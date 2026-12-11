@@ -214,3 +214,53 @@ func TestStickyFileHeader(t *testing.T) {
 		t.Fatalf("screen at the top = %v", s[:2])
 	}
 }
+
+func TestFileMode(t *testing.T) {
+	// a.go is now 1..7 with line 2 changed and old lines 5-6 ("five", "six") deleted.
+	raw := `diff --git a/a.go b/a.go
+--- a/a.go
++++ b/a.go
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+@@ -4,4 +4,2 @@
+ four
+-five
+-six
+ seven
+`
+	m := modelOf(t, raw, config.RepoConfig{})
+	m.contents = map[string][]string{"a.go": {"one", "TWO", "three", "four", "seven", "eight", "nine"}}
+	m.fileMode = true
+	old := thread.Thread{ID: "1", File: "a.go", Side: "old", Line: 5, LineText: "five", Messages: user("why gone?")}
+	m = update(m, peerData{m.worktree, thread.ToTUI{Restore: []thread.Thread{old}}})
+
+	var got []string
+	for _, r := range m.rows {
+		switch r.kind {
+		case rowLine:
+			got = append(got, fmt.Sprintf("%d %d %s%s %v", r.old, r.new, r.op, r.text, r.del))
+		case rowHunk:
+			got = append(got, "hunk")
+		case rowThread:
+			got = append(got, "thread")
+		}
+	}
+	want := []string{
+		"1 1  one false", "0 2 +TWO true", "3 3  three false", "4 4  four false",
+		"7 5  seven true", "thread", "thread", "8 6  eight false", "9 7  nine false",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rows:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if !strings.Contains(ansi.Strip(m.View().Content), "   7    5 ▔seven") {
+		t.Fatal("deleted-lines mark not drawn")
+	}
+
+	m.setFileMode(false)
+	if !slices.ContainsFunc(m.rows, func(r row) bool { return r.kind == rowHunk }) {
+		t.Fatal("diff mode has no hunks")
+	}
+}

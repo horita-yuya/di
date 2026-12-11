@@ -555,3 +555,19 @@ func TestWrapBodyTable(t *testing.T) {
 		t.Errorf("a table that cannot fit should stay text, got %q", got)
 	}
 }
+
+func TestModeButtons(t *testing.T) {
+	m, _ := newModel(t)
+	footer := strings.Split(ansi.Strip(m.View().Content), "\n")[m.height-1]
+	if !strings.Contains(footer, " Diff   File    Commit & Push") {
+		t.Fatalf("footer %q", footer)
+	}
+	m = click(m, lipgloss.Width(footer[:strings.Index(footer, " File ")])+1, m.height-1)
+	if !m.fileMode {
+		t.Fatal("File not selected")
+	}
+	m = click(m, lipgloss.Width(footer[:strings.Index(footer, " Diff ")])+1, m.height-1)
+	if m.fileMode {
+		t.Fatal("Diff not selected")
+	}
+}

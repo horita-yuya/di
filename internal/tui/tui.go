@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -75,8 +76,10 @@ type row struct {
 	kind     rowKind
 	file     *gitdiff.File
 	frag     *gitdiff.TextFragment
-	idx      int    // index into frag.Lines for rowLine
-	old, new int    // line numbers for rowLine (0 if absent on that side), positions for rowHunk
+	idx      int // index into frag.Lines for rowLine
+	old, new int // line numbers for rowLine (0 if absent on that side), positions for rowHunk
+	op       gitdiff.LineOp
+	del      bool   // File mode: lines were deleted just above this one
 	thread   string // thread ID for rowThread and rowComment
 	text     string
 }
@@ -102,12 +105,13 @@ type node struct {
 }
 
 type loadedMsg struct {
-	cfg    config.RepoConfig
-	branch string
-	raw    string
-	files  []*gitdiff.File
-	err    error
-	gen    int
+	cfg      config.RepoConfig
+	branch   string
+	raw      string
+	files    []*gitdiff.File
+	contents map[string][]string // File mode: each file's lines in the working tree
+	err      error
+	gen      int
 }
 
 // Messages from goroutines carry the worktree they are for, which need not be the one shown.
@@ -150,6 +154,8 @@ type worktree struct {
 	raw    string
 	files  []*gitdiff.File
 	err    error
+
+	contents map[string][]string // File mode: path → its lines in the working tree, read on each load
 
 	threads     []thread.Thread
 	seq         int               // last thread ID; IDs stay unique after a thread is resolved
@@ -218,6 +224,8 @@ type model struct {
 	base  string
 	bases []string // diff targets selectable in the footer: the configured base, origin/main and HEAD (uncommitted changes)
 	gen   int      // bumped on base or worktree change so in-flight loads for the old ones are dropped
+
+	fileMode bool // show each changed file whole as it is now, its changes highlighted, instead of the diff
 
 	mouseX, mouseY int
 
@@ -322,7 +330,26 @@ func (m model) load() tea.Msg {
 	if c, err := config.Load(); err == nil {
 		cfg = c.Repo(m.slug) // pick up edits, e.g. set_collapsed from Claude
 	}
-	return loadedMsg{cfg: cfg, branch: m.repo.Branch(), raw: raw, files: files, err: err, gen: m.gen}
+	msg := loadedMsg{cfg: cfg, branch: m.repo.Branch(), raw: raw, files: files, err: err, gen: m.gen}
+	if m.fileMode {
+		msg.contents = readContents(m.repo.Root, files)
+	}
+	return msg
+}
+
+// readContents reads the working tree lines of the files that still exist as text. The new side of every
+// base is the working tree, so these are the files as the diff ends.
+func readContents(root string, files []*gitdiff.File) map[string][]string {
+	c := map[string][]string{}
+	for _, f := range files {
+		if f.IsDelete || f.IsBinary {
+			continue
+		}
+		if lines, err := readShown(root, f.NewName); err == nil {
+			c[f.NewName] = lines
+		}
+	}
+	return c
 }
 
 func (m model) Init() tea.Cmd { return m.load }
@@ -344,7 +371,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.branch, m.err = cmp.Or(msg.branch, m.branch), msg.err
 		cfgChanged := !slices.Equal(msg.cfg.CollapsedGlobs, m.cfg.CollapsedGlobs)
-		if msg.err != nil || (!cfgChanged && msg.raw == m.raw && m.rows != nil) {
+		contentsChanged := msg.contents != nil && !maps.EqualFunc(msg.contents, m.contents, slices.Equal)
+		if msg.contents != nil {
+			m.contents = msg.contents
+		}
+		if msg.err != nil || (!cfgChanged && !contentsChanged && msg.raw == m.raw && m.rows != nil) {
 			return m, next
 		}
 		if cfgChanged {
@@ -558,6 +589,16 @@ func (m *model) click(x, y int) tea.Cmd {
 			}
 			fx += w + 1
 		}
+		fx++ // two spaces before the mode buttons
+		for _, fm := range []bool{false, true} {
+			w := lipgloss.Width(modeLabel(fm))
+			if x >= fx && x < fx+w && fm != m.fileMode {
+				m.setFileMode(fm)
+				m.gen++ // the next load reads the files, or stops reading them
+				return m.load
+			}
+			fx += w + 1
+		}
 		fx++ // two spaces before the commit button
 		if !m.pushing && x >= fx && x < fx+lipgloss.Width(" Commit & Push ") {
 			m.editing, m.commit, m.direct = true, true, false
@@ -732,8 +773,16 @@ func (m *model) submit() tea.Cmd {
 		r := m.target
 		k := r.key()
 		var ctx []string
-		for _, l := range r.frag.Lines[max(0, r.idx-8):min(len(r.frag.Lines), r.idx+9)] {
-			ctx = append(ctx, strings.TrimSuffix(l.String(), "\n"))
+		if r.frag != nil {
+			for _, l := range r.frag.Lines[max(0, r.idx-8):min(len(r.frag.Lines), r.idx+9)] {
+				ctx = append(ctx, strings.TrimSuffix(l.String(), "\n"))
+			}
+		} else { // an unchanged line of a whole file in File mode
+			lines := m.contents[path(r.file)]
+			hi := min(len(lines), r.new+8)
+			for _, l := range lines[min(max(0, r.new-9), hi):hi] {
+				ctx = append(ctx, " "+l)
+			}
 		}
 		m.seq++
 		m.threads = append(m.threads, thread.Thread{
@@ -782,19 +831,24 @@ func (m *model) build() {
 		}
 		var body []row
 		lines := map[lineKey]string{}
-		for _, frag := range f.TextFragments {
-			old, new := int(frag.OldPosition), int(frag.NewPosition)
-			body = append(body, row{kind: rowHunk, file: f, frag: frag, old: old, new: new, text: printable(frag.Header())})
-			for i, l := range frag.Lines {
-				r := row{kind: rowLine, file: f, frag: frag, idx: i, text: printable(strings.TrimSuffix(l.Line, "\n"))}
-				if l.Old() {
-					r.old, old = old, old+1
+		alias := map[lineKey]lineKey{} // File mode: a deleted line → the line its threads show under
+		if content, ok := m.contents[p]; m.fileMode && ok {
+			body = wholeFile(f, content, lines, alias)
+		} else {
+			for _, frag := range f.TextFragments {
+				old, new := int(frag.OldPosition), int(frag.NewPosition)
+				body = append(body, row{kind: rowHunk, file: f, frag: frag, old: old, new: new, text: printable(frag.Header())})
+				for i, l := range frag.Lines {
+					r := row{kind: rowLine, file: f, frag: frag, idx: i, op: l.Op, text: printable(strings.TrimSuffix(l.Line, "\n"))}
+					if l.Old() {
+						r.old, old = old, old+1
+					}
+					if l.New() {
+						r.new, new = new, new+1
+					}
+					lines[r.key()] = r.text
+					body = append(body, r)
 				}
-				if l.New() {
-					r.new, new = new, new+1
-				}
-				lines[r.key()] = r.text
-				body = append(body, r)
 			}
 		}
 		attached := map[lineKey][]thread.Thread{}
@@ -804,6 +858,9 @@ func (m *model) build() {
 			}
 			k := lineKey{t.Side, t.Line}
 			if text, ok := lines[k]; ok && text == t.LineText {
+				if a, ok := alias[k]; ok {
+					k = a
+				}
 				attached[k] = append(attached[k], t)
 			} else {
 				m.rows = append(m.rows, threadRows(f, t, printable(fmt.Sprintf("(outdated %s:%d) ", t.Side, t.Line)), m.status[t.ID], m.diffWidth()-codeX)...)
@@ -863,6 +920,61 @@ func (m *model) build() {
 		}
 	}
 	m.scroll()
+}
+
+// wholeFile is f's rows in File mode: every line of content, the file as it is now, with the added ones from f's
+// hunks. Deleted lines get no row; the line after them is marked, and lines and alias record them so their
+// threads show under it.
+func wholeFile(f *gitdiff.File, content []string, lines map[lineKey]string, alias map[lineKey]lineKey) []row {
+	var body []row
+	var deleted []lineKey // since the last row
+	add := func(r row) {
+		r.del = len(deleted) > 0
+		for _, k := range deleted {
+			alias[k] = r.key()
+		}
+		deleted = nil
+		lines[r.key()] = r.text
+		body = append(body, r)
+	}
+	old, new := 1, 1             // the next line on each side
+	context := func(until int) { // unchanged lines outside the hunks, up to new line until
+		for ; new < until && new <= len(content); old, new = old+1, new+1 {
+			add(row{kind: rowLine, file: f, op: gitdiff.OpContext, old: old, new: new, text: printable(content[new-1])})
+		}
+	}
+	for _, frag := range f.TextFragments {
+		start := int(frag.NewPosition)
+		if frag.NewLines == 0 { // a hunk that only deletes is positioned at the line before
+			start++
+		}
+		context(start)
+		old, new = int(frag.OldPosition), start
+		if frag.OldLines == 0 {
+			old++
+		}
+		for i, l := range frag.Lines {
+			r := row{kind: rowLine, file: f, frag: frag, idx: i, op: l.Op, text: printable(strings.TrimSuffix(l.Line, "\n"))}
+			if l.Old() {
+				r.old, old = old, old+1
+			}
+			if !l.New() {
+				lines[r.key()] = r.text
+				deleted = append(deleted, r.key())
+				continue
+			}
+			r.new, new = new, new+1
+			add(r)
+		}
+	}
+	context(len(content) + 1)
+	if len(deleted) > 0 && len(body) > 0 { // deleted at the end: under the last line
+		body[len(body)-1].del = true
+		for _, k := range deleted {
+			alias[k] = body[len(body)-1].key()
+		}
+	}
+	return body
 }
 
 // threadRows renders t as rows of at most width cells, wrapping message bodies. status is Claude's progress note.
@@ -1263,6 +1375,7 @@ func (m model) View() tea.View {
 		var text string
 		st := lipgloss.NewStyle()
 		pre, btn := "  ", "" // gutter, button after it
+		mark := false        // text has the deleted-lines mark at codeX-2, drawn in the deletion color
 		switch r.kind {
 		case rowFile:
 			st = headerStyle
@@ -1281,10 +1394,14 @@ func (m model) View() tea.View {
 		case rowHunk:
 			st, text = hunkStyle, r.text
 		case rowLine:
-			op := r.frag.Lines[r.idx].Op
+			op := r.op
 			text = fmt.Sprintf("%4s %4s %s%s", num(r.old), num(r.new), op, r.text)
 			if i == hover || m.selected(r) {
 				pre, btn = "", "+ "
+			}
+			if r.del && op == gitdiff.OpContext { // File mode: lines were deleted above it, marked where the op goes
+				text = fmt.Sprintf("%4s %4s ▔%s", num(r.old), num(r.new), r.text)
+				mark = true
 			}
 			switch op {
 			case gitdiff.OpAdd:
@@ -1303,8 +1420,12 @@ func (m model) View() tea.View {
 		// Rendered in pieces: an inner style would cut the line background.
 		w := diffW - lipgloss.Width(pre+btn)
 		text = ansi.Truncate(strings.ReplaceAll(text, "\t", "    "), w, "")
-		diff = append(diff, st.Inline(true).Render(pre)+buttonStyle.Render(btn)+
-			links(st, text+strings.Repeat(" ", max(0, w-ansi.StringWidth(text)))))
+		text += strings.Repeat(" ", max(0, w-ansi.StringWidth(text)))
+		body := links(st, text)
+		if at := codeX - 2; mark && ansi.StringWidth(text) > at {
+			body = links(st, ansi.Truncate(text, at, "")) + st.Inline(true).Foreground(delStyle.GetForeground()).Render("▔") + links(st, ansi.TruncateLeft(text, at+1, ""))
+		}
+		diff = append(diff, st.Inline(true).Render(pre)+buttonStyle.Render(btn)+body)
 	}
 	if len(m.rows) == 0 {
 		diff = append(diff, dimStyle.Render("no changes against "+m.base))
@@ -1323,6 +1444,14 @@ func (m model) View() tea.View {
 			st = buttonStyle
 		}
 		footer += " " + st.Render(" "+b+" ")
+	}
+	footer += " "
+	for _, fm := range []bool{false, true} {
+		st := cancelStyle
+		if fm == m.fileMode {
+			st = buttonStyle
+		}
+		footer += " " + st.Render(modeLabel(fm))
 	}
 	footer += "  " + buttonStyle.Render(map[bool]string{false: " Commit & Push ", true: " Pushing… "}[m.pushing]) + "  " + buttonStyle.Render(" Open PR ")
 	footer += fmt.Sprintf("  %d files  +%d -%d", len(m.files), add, del)
@@ -1487,6 +1616,25 @@ func (m model) connection() string {
 		return addStyle.Bold(true).Render(fmt.Sprintf("● Claude connected (%d)", len(m.peers))) + "  "
 	}
 	return dimStyle.Render("○ Claude not connected") + "  "
+}
+
+// modeLabel is the footer button of the diff view (false) or File mode (true).
+func modeLabel(fileMode bool) string {
+	if fileMode {
+		return " File "
+	}
+	return " Diff "
+}
+
+// setFileMode switches between the diff and File mode, reading the files at once so File mode shows them
+// without waiting for the next load.
+func (m *model) setFileMode(on bool) {
+	m.fileMode = on
+	m.contents = nil
+	if on && m.repo != nil {
+		m.contents = readContents(m.repo.Root, m.files)
+	}
+	m.build()
 }
 
 // printable replaces control characters (C0 but tab and newline, DEL, C1) in untrusted text, such as diff lines,

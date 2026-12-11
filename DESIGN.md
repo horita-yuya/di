@@ -179,9 +179,17 @@ git 実行は tea.Cmd 内 (goroutine) で行い UI をブロックしない。
   Claude の作業中は `💬 [AI: <set_status の text>…]` (printable 化し改行は空白にして 1 行)。
 - スレッド末尾の `Comment` ボタンでスレッドにコメントを追加 (送信で Claude に push)。
   対象 (Side, Line) の行内容が LineText と一致しなければ outdated 扱いで file header 直下に表示。
-- footer: `<status> <branch> ← [bases]  Commit & Push  Open PR  N files  +A -D`。
+- footer: `<status> <branch> ← [bases]  Diff File  Commit & Push  Open PR  N files  +A -D`。
   Commit & Push のメッセージは画面中央のダイアログ (角丸枠、タイトル、textarea (幅 min(画面-6, 72))、`Commit` / `Cancel`) で入力する。
   View の最後に描画済みの行へ重ねる。開いている間は modal で、ボタン以外のクリックは無視する。
+
+### File mode
+- footer の `Diff` / `File` (base ボタンと同じく選択中が緑) で切替。削除行が多いと最終的な実装が読みにくく、ファイル全体を見ると変更箇所が分からない、の両方を解決する表示。
+- `File` では各ファイルを working tree の内容 (どの base でも diff の new 側は working tree) で全行表示し、hunk の追加行を緑で重ねる。hunk header は出さない。
+  削除行は行にしない。直後の行 (末尾の削除なら最終行) に印を付け、context 行なら op 桁に赤の `▔` を描く (置換なら追加行の緑で分かる)。
+- 内容は `load` (fileMode の時だけ) で読み `worktree.contents` に持つ。切替時は即座に同期で読む。raw が同じでも内容が変われば再構築する。
+  削除 / binary / 読めないファイルは diff 表示のまま。
+- コメントはそのまま付けられる (hunk 外の行の Context は内容の前後 8 行)。old 側 (削除行) のスレッドは印の付いた行の下に出す。
 
 ### 制御文字
 diff 行 / hunk header / ファイル名 / スレッド本文 / git エラーは信頼できないので、描画前に `printable()` で C0 (tab と改行以外)・DEL・C1 を `�` に置き換える

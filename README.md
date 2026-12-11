@@ -29,6 +29,7 @@ Comment threads live only inside the di process and are gone when di exits; afte
 Light theme only. While running, di switches the terminal background to white (OSC 10/11) and restores it on exit (OSC 110/111).
 
 The footer has base buttons for the configured base, `origin/main` and `HEAD` (uncommitted changes only: staged, unstaged and untracked). Click one to choose the diff target.
+Next to them, `Diff` / `File` switch the view: `File` shows each changed file whole as it is now, with added lines highlighted and deleted lines left out (a red `▔` marks where lines were deleted), so the final code reads without the noise of removed lines while the changes stay visible.
 The footer's `Commit & Push` button opens the input for a commit message; `enter` or `Commit` runs `git add -A`, `git commit` and `git push -u origin HEAD`.
 The `Open PR` button opens the branch's pull request in the browser via `gh` (or the create page if none exists).
 An empty message uses the Unix timestamp. Errors are shown in the footer.
@@ -49,6 +50,7 @@ Mouse driven (the keyboard only does `↑` / `↓` and `ctrl+c` to quit).
 | `Resolve` in AI Replies (under the tree) | Delete the thread and tell Claude; click the rest of the entry to jump to it |
 | `Comment` / `Cancel` under the input (opens right below the line, aligned with the code text) | Send / discard (`enter` also sends; newline with `alt+enter` or `ctrl+j`) |
 | Base button in the footer | Diff against that base |
+| `Diff` / `File` in the footer | Show the diff, or each changed file whole with its changes highlighted |
 | `Commit & Push` in the footer | Commit all changes and push, with the message typed in a dialog (`Commit` / `Cancel`) |
 | `Open PR` in the footer | Open the branch's pull request (or the create page) in the browser |
 | `Restore` in AI Replies (shown when it is empty) | Ask Claude to restore the unresolved threads after di restarted (the note after it shows the request, then how many threads came back) |
